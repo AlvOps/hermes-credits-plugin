@@ -122,6 +122,14 @@ function callStats(call) {
   return oneLine(bits.join(' · '), 78)
 }
 
+/** `shell.exec` rides the canonical dispatcher, which refuses a call without
+ *  `session_id` (4001 invalid_params) — the focused chat's runtime id must go
+ *  with the command. A fresh draft has no id yet, so it is omitted there. */
+function shellParams(command) {
+  const sessionId = host.state?.focusedSessionId?.get?.() ?? host.state?.activeSessionId?.get?.() ?? null
+  return sessionId ? { command, session_id: sessionId } : { command }
+}
+
 /** One reader run: the scoped call list, or a thrown reason. Failures are
  *  logged with the command, so the desktop's own log carries the diagnosis
  *  (renderer console output lands in ~/.hermes/logs/desktop.log). */
@@ -129,7 +137,7 @@ async function runCalls(scope) {
   const command = `${CALLS_CMD} --limit ${FEED_LIMIT} --max-bytes ${FEED_BYTES}${scope}`
 
   try {
-    const result = await host.request('shell.exec', { command })
+    const result = await host.request('shell.exec', shellParams(command))
     const stdout = String(result?.stdout || '').trim()
 
     if (!stdout) {
@@ -408,7 +416,7 @@ function snapshotFromApi(credits, key) {
  *  `shell.exec` redacts the output before it crosses the RPC boundary. */
 async function readViaShell() {
   try {
-    const result = await host.request('shell.exec', { command: READER_CMD })
+    const result = await host.request('shell.exec', shellParams(READER_CMD))
     const stdout = String(result?.stdout || '').trim()
 
     if (!stdout) {

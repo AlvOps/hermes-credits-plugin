@@ -2,5 +2,7 @@ name: credits
 description: >-
   OpenRouter credits inside the Hermes desktop app: a statusbar chip with the live
   balance, and a dockable pane showing the API-key quota, the monthly budget, and
-  a per-conversation call log with the billed price of every API call.
-version: "1.0.0"
+  a per-conversation call log with the billed price of every API call. A
+  conversation's delegated subagent calls are attributed to it and shown as
+  `↳ N delegated · ~$X`, so the log covers the work the chat actually spawned.
+version: "1.1.0"

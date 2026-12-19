@@ -154,6 +154,16 @@ unparseable. So the reader emits compact JSON, only the fields the pane reads,
 oldest rows dropped until the body fits (`--max-bytes`, default 3600), with
 `dropped` reporting the count it hid. `--max-bytes 0` disables the cap.
 
+**Delegations are priced too.** A delegated subagent runs as its own session
+(`platform=subagent`, a fresh durable id), and its API-call lines put `write=` /
+`hdr=` / `ttfb=` where a plain call has `id=` right after the latency — so a
+positional regex silently dropped every delegation and the pane looked cheap.
+The reader parses the key/value tail instead, attributes subagent sessions to the
+chat that spawned them (the `delegate_task` → first-turn bracket, the log carries
+no explicit edge), and reports scope totals over every matched row
+(`calls_total`, `cost_total`, `delegated_calls`, `delegated_cost`) so the
+`↳ N delegated · ~$X` note survives the payload cap.
+
 **The call log is per-conversation.** `agent.log` records durable session ids
 (`20261013_130515_60c42a`), never a runtime handle. The plugin scopes the read to
 `host.state.focusedStoredSessionId`, validates the shape

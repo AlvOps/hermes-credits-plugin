@@ -40,8 +40,8 @@ Two halves: a **renderer half** on the machine running the desktop app, and
 
 ### 1 — Desktop half
 
-`plugin.js` lives at the repo root, the layout the Hermes desktop installer looks
-for, so install it from the Git URL:
+`desktop/plugin.js` is the SDK entrypoint the Hermes desktop installer looks for
+(it accepts this, or a root `plugin.js`), so install it from the Git URL:
 
 > **Settings → Plugins → Install from Git** → `https://github.com/AlvOps/hermes-credits-plugin`
 
@@ -50,7 +50,7 @@ for, so install it from the Git URL:
 
 ```bash
 git clone https://github.com/AlvOps/hermes-credits-plugin
-cp hermes-credits-plugin/plugin.js ~/.hermes/desktop-plugins/credits/plugin.js
+cp hermes-credits-plugin/desktop/plugin.js ~/.hermes/desktop-plugins/credits/plugin.js
 ```
 
 The app watches `desktop-plugins/` and hot-reloads on save. Fallback: **⌘K →
@@ -200,7 +200,7 @@ Silence there means both bars are painting.
 ## Layout
 
 ```
-plugin.js                        renderer half — pane + statusbar chip
+desktop/desktop/plugin.js                renderer half — pane + statusbar chip
 plugin.yaml                      plugin card metadata (name, description, version)
 assets/credits-pane.png          the screenshot above
 backend/openrouter-credits.py    balance, API-key quota, monthly budget

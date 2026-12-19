@@ -213,38 +213,51 @@ function parseAccountLines(lines) {
 
 let store = null
 let rest = null
-let connection = ''
-let profile = ''
+
+/** The connection and the owning profile of the focused chat, read as atoms so a
+ *  profile switch or a re-pointed gateway re-keys the queries instead of reusing
+ *  the previous backend's snapshot. `focusedSessionProfile` is the chat's owner;
+ *  `profile` is the fallback when the atom is absent. */
+function useScope() {
+  const connection = useValue(host.state.connectionId)
+  const focused = useValue(host.state.focusedSessionProfile || host.state.profile)
+  return {
+    connection: String(connection || ''),
+    profile: String(focused || '')
+  }
+}
 
 /** Every cache key names the connection, profile and chat it belongs to: two
  *  windows on two backends must never read each other's last snapshot. */
-function storageKey(kind, sessionId) {
-  return `${kind}:${connection || 'local'}:${profile || 'default'}:${sessionId || 'none'}`
+function storageKey(kind, scope, sessionId) {
+  return `${kind}:${scope?.connection || 'local'}:${scope?.profile || 'default'}:${sessionId || 'none'}`
 }
 
-function readCached(kind, sessionId) {
+function readCached(kind, scope, sessionId) {
   try {
-    const cached = store?.get(storageKey(kind, sessionId), null)
+    const cached = store?.get(storageKey(kind, scope, sessionId), null)
     return cached && typeof cached === 'object' && Number.isFinite(cached.at) ? cached : null
   } catch {
     return null
   }
 }
 
-function remember(kind, sessionId, payload) {
+function remember(kind, scope, sessionId, payload) {
   try {
-    store?.set(storageKey(kind, sessionId), payload)
+    store?.set(storageKey(kind, scope, sessionId), payload)
   } catch {
     // Persistence is a nicety; a failed write must never break the readout.
   }
 }
 
-/** One `/usage` read from this plugin's own backend route. */
-async function readUsage(sessionId) {
+/** One `/usage` read from this plugin's own backend route, naming the chat's
+ *  owning profile so a chat from another profile is read from its own store. */
+async function readUsage(sessionId, scope) {
   if (!sessionId) throw new Error('no conversation id')
   if (!rest) throw new Error('this plugin has no backend namespace')
 
-  const payload = await rest(`/usage?session_id=${encodeURIComponent(sessionId)}`)
+  const owner = scope?.profile ? `&profile=${encodeURIComponent(scope.profile)}` : ''
+  const payload = await rest(`/usage?session_id=${encodeURIComponent(sessionId)}${owner}`)
 
   if (!payload || typeof payload !== 'object') throw new Error('empty usage answer')
   if (payload.error) throw new Error(String(payload.error).slice(0, 200))
@@ -252,9 +265,9 @@ async function readUsage(sessionId) {
   return { ...payload, at: Date.now() }
 }
 
-function useAccount(sessionId) {
+function useAccount(sessionId, cacheId, scope) {
   return useQuery({
-    queryKey: [ID, 'account', connection, profile, sessionId || 'none'],
+    queryKey: [ID, 'account', scope?.connection || '', scope?.profile || '', sessionId || 'none'],
     enabled: Boolean(sessionId),
     queryFn: async () => {
       const result = await host.request('session.account_usage', { session_id: sessionId })
@@ -262,7 +275,9 @@ function useAccount(sessionId) {
 
       if (!parsed) throw new Error('backend reported no account limits')
 
-      remember('account', sessionId, parsed)
+      // Cached under the durable id: a runtime id dies with the app, so keying on
+      // it would grow storage forever and never hit after a restart.
+      remember('account', scope, cacheId || sessionId, parsed)
       return parsed
     },
     staleTime: 30_000,
@@ -271,13 +286,13 @@ function useAccount(sessionId) {
   })
 }
 
-function useUsage(sessionId) {
+function useUsage(sessionId, scope) {
   return useQuery({
-    queryKey: [ID, 'usage', connection, profile, sessionId || 'none'],
+    queryKey: [ID, 'usage', scope?.connection || '', scope?.profile || '', sessionId || 'none'],
     enabled: Boolean(sessionId),
     queryFn: async () => {
-      const payload = await readUsage(sessionId)
-      remember('usage', sessionId, payload)
+      const payload = await readUsage(sessionId, scope)
+      remember('usage', scope, sessionId, payload)
       return payload
     },
     staleTime: 5_000,
@@ -313,12 +328,12 @@ function ago(at) {
 
 // ── the spend list ─────────────────────────────────────────────────────────
 
-function SpendFeed({ sessionId }) {
+function SpendFeed({ sessionId, scope }) {
   const t = usePluginI18n(ID)
   const busy = useValue(host.state.busy)
   const live = useValue(host.state.focusedUsage)
-  const query = useUsage(sessionId)
-  const cached = readCached('usage', sessionId)
+  const query = useUsage(sessionId, scope)
+  const cached = readCached('usage', scope, sessionId)
   const payload = query.data || cached || {}
   const fresh = Boolean(query.data)
   const detailed = payload.rows || []
@@ -357,6 +372,9 @@ function SpendFeed({ sessionId }) {
     rows.length ? jsx('span', { className: 'hc-note', children: t('callsSummary', totals.calls || 0, totalText) }) : null,
     delegated ? jsx('span', { className: 'hc-note hc-delegated', children: delegated }) : null,
     totals.unpriced ? jsx('span', { className: 'hc-note', children: t('unpriced', totals.unpriced) }) : null,
+    // The payload caps the rows it renders; the totals above still cover all of
+    // them, so say how many are not on screen.
+    payload.truncated ? jsx('span', { className: 'hc-note', children: t('olderHidden', payload.truncated) }) : null,
     jsx('button', {
       className: 'hc-feed-clear',
       type: 'button',
@@ -405,9 +423,11 @@ function CreditsPane() {
   const t = usePluginI18n(ID)
   const runtimeId = useFocusedRuntimeId()
   const storedId = useFocusedStoredId()
+  const scope = useScope()
   const sessionId = storedId && DURABLE_ID.test(storedId) ? storedId : ''
-  const query = useAccount(runtimeId)
-  const snapshot = query.data || readCached('account', runtimeId)
+  const cacheId = sessionId || runtimeId
+  const query = useAccount(runtimeId, cacheId, scope)
+  const snapshot = query.data || readCached('account', scope, cacheId)
   const fresh = Boolean(query.data)
 
   const header = jsxs('div', { className: 'hc-head', children: [
@@ -459,7 +479,7 @@ function CreditsPane() {
       const percent = quotaPercent
 
       children.push(jsxs('div', { className: 'hc-block', children: [
-        jsx('div', { className: 'hc-split', children: [
+        jsxs('div', { className: 'hc-split', children: [
           jsx('span', { className: 'hc-key', children: t('quota') }),
           jsx('span', { className: 'hc-note', children: t('usedPercent', Math.round(percent)) })
         ] }),
@@ -505,7 +525,7 @@ function CreditsPane() {
   return jsxs('div', {
     className: 'hc-pane',
     'data-tour': 'credits-pane',
-    children: [header, body, jsx(SpendFeed, { sessionId }), footer]
+    children: [header, body, jsx(SpendFeed, { sessionId, scope }), footer]
   })
 }
 
@@ -514,8 +534,11 @@ function CreditsPane() {
 function CreditsChip() {
   const t = usePluginI18n(ID)
   const runtimeId = useFocusedRuntimeId()
-  const query = useAccount(runtimeId)
-  const snapshot = query.data || readCached('account', runtimeId)
+  const storedId = useFocusedStoredId()
+  const scope = useScope()
+  const cacheId = DURABLE_ID.test(storedId) ? storedId : runtimeId
+  const query = useAccount(runtimeId, cacheId, scope)
+  const snapshot = query.data || readCached('account', scope, cacheId)
 
   const label = Number.isFinite(snapshot?.balance)
     ? money(snapshot.balance)
@@ -544,8 +567,6 @@ export default {
   register(ctx) {
     store = ctx.storage
     rest = ctx.rest?.bind(ctx) || null
-    connection = String(host.state.connectionId?.get?.() || '')
-    profile = String(host.state.profile?.get?.() || '')
     ctx.i18n.register({ en: EN })
 
     const style = document.createElement('style')

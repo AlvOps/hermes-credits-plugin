@@ -104,3 +104,76 @@ def test_expired_cache_entry_is_dropped():
 
     assert api._cache_get(("profile-a", SESSION)) is None
     assert ("profile-a", SESSION) not in api._CACHE
+
+
+def test_rows_that_differ_only_by_route_are_distinct():
+    a = _usage(SESSION)
+    b = dict(_usage(SESSION), billing_base_url="https://openrouter.ai/api/v1/", billing_mode="chat")
+    payload = api.assemble(_session(), [a, b], set())
+
+    assert len({row["key"] for row in payload["rows"]}) == 2
+
+
+def test_capped_rows_are_reported_while_totals_keep_counting():
+    rows = [_usage(SESSION, model=f"m{index}", calls=1) for index in range(api._MAX_ROWS + 5)]
+    payload = api.assemble(_session(), rows, set())
+
+    assert len(payload["rows"]) == api._MAX_ROWS
+    assert payload["truncated"] == 5
+    assert payload["totals"]["calls"] == api._MAX_ROWS + 5
+
+
+def test_a_malformed_profile_never_becomes_a_path():
+    import pytest
+
+    try:
+        import persistence_assembly  # noqa: F401
+    except Exception:
+        pytest.skip("hermes is not importable here")
+
+    ambient = api._scope_for("")
+    assert api._scope_for("../../etc").profile_dir == ambient.profile_dir
+    assert api._scope_for("not a profile").profile_dir == ambient.profile_dir
+    assert api._scope_for(ambient.name).profile_dir == ambient.profile_dir
+
+
+def test_delegate_chain_rolls_up_grandchildren_only_through_delegate_edges():
+    import pytest
+
+    try:
+        from persistence.conversation.sessions import SessionLineageKind as Kind
+    except Exception:
+        pytest.skip("hermes is not importable here")
+
+    GRAND = "20261219_101030_dddddd"
+    BRANCHED = "20261219_101040_eeeeee"
+    records = {
+        CHILD: SimpleNamespace(parent_session_id=SESSION, lineage_kind=Kind.DELEGATE),
+        GRAND: SimpleNamespace(parent_session_id=CHILD, lineage_kind=Kind.DELEGATE),
+        BRANCHED: SimpleNamespace(parent_session_id=SESSION, lineage_kind=Kind.BRANCH),
+        OTHER: SimpleNamespace(parent_session_id=SESSION, lineage_kind=None),
+    }
+    store = SimpleNamespace(sessions=SimpleNamespace(get=lambda sid: records.get(sid)))
+
+    delegated, truncated = api._delegated_children(store, SESSION, [CHILD, GRAND, BRANCHED, OTHER])
+
+    assert delegated == {CHILD, GRAND}
+    assert truncated is False
+
+
+def test_delegate_candidates_are_bounded_and_say_so():
+    import pytest
+
+    try:
+        from persistence.conversation.sessions import SessionLineageKind as Kind
+    except Exception:
+        pytest.skip("hermes is not importable here")
+
+    record = SimpleNamespace(parent_session_id=SESSION, lineage_kind=Kind.DELEGATE)
+    store = SimpleNamespace(sessions=SimpleNamespace(get=lambda sid: record))
+    candidates = [f"20261219_1010{index:02d}_aaaaaa" for index in range(api.MAX_CHILD_CANDIDATES + 3)]
+
+    delegated, truncated = api._delegated_children(store, SESSION, candidates)
+
+    assert truncated is True
+    assert len(delegated) == api.MAX_CHILD_CANDIDATES

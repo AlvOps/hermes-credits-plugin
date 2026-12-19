@@ -78,16 +78,21 @@ Two scoped Hermes surfaces, nothing else:
    route the focused chat runs, fetched in that chat's owning profile's scope.
    Hermes resolves the credential; the renderer never sees a key, and this
    plugin never opens `.env`.
-2. **`/api/plugins/credits/usage?session_id=…`** — the conversation store's
-   per-model usage rows for exactly that chat, via
-   `open_persistence_reader` + `insight_model_usage`. Delegate spend is
-   attributed only through the store's own lineage
-   (`lineage_kind == DELEGATE`), never by a time bracket.
+2. **`/api/plugins/credits/usage?session_id=…&profile=…`** — the conversation
+   store's per-model usage rows for exactly that chat, via
+   `open_persistence_reader` + `insight_model_usage`. `profile` names the chat's
+   owning profile when it is not this process's; an absent or malformed value
+   falls back to the ambient one instead of becoming a path. Delegate spend is
+   attributed only through the store's own lineage (`lineage_kind == DELEGATE`),
+   walked up from each row's session so a subagent's own subagents roll up too,
+   and never by a time bracket.
 
 There is no shell door, no `agent.log` scraper, no OpenRouter call of the
 plugin's own, no borrowed session and no global cache. Backend results are
-memoised in-process per `(profile home, session id)` for 20 seconds; the pane's
-last-known snapshot is stored per connection, profile and chat.
+memoised in-process per `(profile home, session id)` for 10 seconds (under the
+pane's 15 s poll, so a tick re-reads), under a lock because the route runs in
+the server's threadpool; the pane's last-known snapshot is stored per
+connection, profile and chat, the account snapshot under the chat's durable id.
 
 ## Design notes
 
@@ -118,6 +123,7 @@ reported".
 | Balance shows `—` | No OpenRouter route on the focused chat's profile | Check the chat's model/provider and the profile's OpenRouter login |
 | Spend list empty, no note | Chat has no conversation id yet | Send a message in the chat, then Refresh |
 | Only one aggregate row | Python half not enabled (gated by `plugins.enabled`) | Enable `credits` in `config.yaml` and restart the gateway |
+| `+N more` beside the summary | The row list is capped at 200; the totals still cover every row | Nothing to fix — the note says what is off screen |
 
 Renderer `console.error` output lands in `~/.hermes/logs/desktop.log` on the
 machine running the app:

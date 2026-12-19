@@ -1,61 +1,30 @@
 /**
- * Credits — OpenRouter balance (and API-key quota) in the Hermes desktop app.
+ * Credits — OpenRouter balance and this chat's spend in the Hermes desktop app.
  *
- * TWO data sources, tried in order, because only one of them is reliable here:
+ * TWO Hermes surfaces, both scoped, and nothing else:
  *
- *  1. The gateway RPC `session.usage` -> `account_lines` (what the backend's
- *     own /usage renders). Sanctioned, and no key comes near the renderer —
- *     but on a MULTIPLEXED backend (`hermes serve`) the OpenRouter fetch fails
- *     closed: `resolve_runtime_provider` raises UnscopedSecretError and
- *     `fetch_account_usage` swallows it into None, so `account_lines` arrives
- *     EMPTY. That is a backend bug, not a "provider has no limits" case.
- *  2. The gateway's `shell.exec` door running `~/.hermes/bin/openrouter-credits.py`
- *     on the BACKEND host — the script reads that host's .env itself and calls
- *     OpenRouter, printing `{credits, key}`. No session needed, and no
- *     credential ever crosses into the renderer (the app blocks reading .env
- *     from disk by design, and rightly so).
+ *  1. `session.account_usage` — the gateway's own /usage account blocks for the
+ *     route the focused chat runs, fetched in that chat's owning profile's
+ *     scope. It resolves the credential itself; the renderer never sees a key.
+ *  2. This plugin's `plugin_api.py` route `/usage?session_id=…` — the
+ *     conversation store's per-model usage rows for exactly that chat, plus its
+ *     explicitly declared delegate children (`lineage_kind == DELEGATE`).
  *
- * The backend script is the only thing to install beside this plugin; drop the
- * folder and the plugin is gone.
- *
- * Surfaces: a statusbar chip (balance at a glance, click reveals the pane) and
- * a pane with the full breakdown. Styling is injected CSS on the app's theme
- * variables — disk plugins are not scanned by Tailwind.
+ * There is no shell door, no `.env` reader, no log scraper, no borrowed
+ * session and no time-bracket attribution. The pane reads the chat the user is
+ * looking at or says it has nothing to read.
  */
 
 import {
   compactNumber, GlyphSpinner, host, PALETTE_AREA, STATUSBAR_AREAS,
   Tip, usePluginI18n, useQuery, useValue
 } from '@hermes/plugin-sdk'
-import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'credits'
 const PANE_ID = `${ID}:pane`
-const CACHE_KEY = 'last-snapshot'
 const POLL_MS = 120_000
-/** Backend-side reader (this plugin's sibling script). `$HOME` is set for the
- *  gateway's shell children; the literal path is the fallback. */
-const READER_CMD = 'python3 "${HOME:-/home/talos}/.hermes/bin/openrouter-credits.py"'
-
-// ── live call log ───────────────────────────────────────────────────────────
-// One row per API call: model, tokens, latency, cache and the billed price.
-// Rows come from the backend reader, which prices each generation from
-// OpenRouter's /generation endpoint — the same total_cost the workspace logs
-// page shows. That endpoint started answering 404 for every id (a call made
-// seconds earlier included), so the reader now falls back to tokens x the
-// provider's own rate: those rows arrive with `est` and render as `~$0.0017`
-// instead of `$0.001741`, because an estimate must not look like an invoice.
-// Newest first; the newest call or two may still be unpriced.
-
-const FEED_LIMIT = 24
-/** `shell.exec` hands back only `stdout[-4000:]`, so the reader caps its own
- *  payload; anything taller arrives as a headless, unparseable fragment. */
-const FEED_BYTES = 3600
-const CALLS_CMD = 'python3 "${HOME:-/home/talos}/.hermes/bin/openrouter-calls.py"'
-/** Last good call list, so a blocked gateway shows recent rows (labelled)
- *  instead of an error where the data should be. */
-const CALLS_CACHE_KEY = 'last-calls'
+const USAGE_MS = 15_000
 /** Bring the pane up on every app start (plugin load), instead of leaving it
  *  behind the palette. Set false to make it fully manual — statusbar chip and
  *  Ctrl+K still open it either way. */
@@ -64,30 +33,6 @@ const AUTO_REVEAL = true
  *  alone: long enough to outlast the tree restore, short enough that closing
  *  the pane mid-session sticks. */
 const STARTUP_WINDOW_MS = 15_000
-
-// Poll fast only while the newest call is waiting on OpenRouter to publish its
-// cost, and only for so long: a generation that never prices must not keep the
-// reader on a 5s leash forever.
-const FAST_MS = 5_000
-const SLOW_MS = 15_000
-const FAST_MAX = 36
-let unpriced = { gen: '', streak: 0 }
-
-function noteUnpriced(payload) {
-  const newest = (payload?.calls || [])[0]
-  const gen = newest && !Number.isFinite(newest.cost) ? newest.gen : ''
-
-  if (!gen) {
-    unpriced = { gen: '', streak: 0 }
-    return
-  }
-
-  unpriced = { gen, streak: unpriced.gen === gen ? unpriced.streak + 1 : 1 }
-}
-
-function refetchDelay() {
-  return unpriced.streak > 0 && unpriced.streak <= FAST_MAX ? FAST_MS : SLOW_MS
-}
 
 function oneLine(value, max = 96) {
   const text = String(value ?? '').replace(/\s+/g, ' ').trim()
@@ -100,164 +45,25 @@ function shortModel(model) {
   return slug.length > 26 ? `${slug.slice(0, 25)}…` : slug || 'model'
 }
 
-/** "2026-10-13 13:33:38" → "13:33:38". */
-function callTime(at) {
-  return String(at || '').slice(11, 19)
-}
-
 function price(value) {
   if (!Number.isFinite(value)) return null
   return `$${value < 0.01 ? value.toFixed(5) : value.toFixed(4)}`
 }
 
-/** The dim second line: what the call consumed. */
-function callStats(call) {
-  const bits = [`in ${compactNumber(call.in)} · out ${compactNumber(call.out)}`]
+function money(value) {
+  return `$${value.toFixed(2)}`
+}
 
-  bits.push(`${call.latency_s.toFixed(1)}s`)
+/** The dim second line: what the row consumed. */
+function rowStats(row) {
+  const bits = [`${compactNumber(row.calls)} ${row.calls === 1 ? 'call' : 'calls'}`]
+  bits.push(`in ${compactNumber(row.in)} · out ${compactNumber(row.out)}`)
 
-  if (call.cache_pct) bits.push(`cache ${call.cache_pct}%`)
-  if (call.upstream) bits.push(call.upstream)
+  if (row.cache_pct) bits.push(`cache ${row.cache_pct}%`)
+  if (row.provider) bits.push(row.provider)
+  if (row.task) bits.push(row.task)
 
   return oneLine(bits.join(' · '), 78)
-}
-
-/** `shell.exec` rides the canonical dispatcher, which refuses a call without
- *  `session_id` (4001 invalid_params) — the focused chat's runtime id must go
- *  with the command. A fresh draft has no id yet, so it is omitted there. */
-/** The desktop addresses `shell.exec` with the focused chat's RUNTIME id; a
- *  draft, a freshly resumed session or a build whose focus atom has not
- *  settled hands us null, and the canonical dispatcher then refuses with
- *  `invalid_params` (the pane falls back to its stale snapshot, which reads
- *  as "the plugin is broken"). Ask the gateway which chats are live and use
- *  the current one — the readers only need a session to run under, not this
- *  conversation's identity. */
-let FALLBACK_SESSION_ID = null
-let ID_DIAG = false
-
-/** Live sessions as the BACKEND knows them (runtime ids). The desktop's focus
- *  atom can hand back an id from another connection's namespace (`local-…`)
- *  or none at all; shell.exec is refused with `invalid_params` for both.
- *  A chat is a chat, and the readers only need one to run under. */
-async function activeSessionIds() {
-  try {
-    const stored = host.state?.focusedStoredSessionId?.get?.() ?? null
-    const result = await host.request('session.active_list', { current_session_id: stored || null })
-    const rows = Array.isArray(result?.sessions) ? result.sessions : []
-
-    return rows.filter(row => row?.id && row?.status !== 'closed')
-  } catch (error) {
-    console.error(`[credits] active_list failed :: ${String(error && error.message || error)}`)
-    return []
-  }
-}
-
-async function resolveSessionId(refresh = false) {
-  if (!refresh && FALLBACK_SESSION_ID) return FALLBACK_SESSION_ID
-
-  const rows = await activeSessionIds()
-  const pick = rows.find(row => row.current) || rows[0] || null
-
-  if (pick?.id) FALLBACK_SESSION_ID = String(pick.id)
-
-  if (!ID_DIAG) {
-    ID_DIAG = true
-    const focus = host.state?.focusedSessionId?.get?.() ?? null
-    console.error(`[credits] session ids :: focus=${focus || '(none)'} active_list=${rows.map(r => `${r.current ? '*' : ''}${r.id}`).join(',') || '(none)'} pick=${FALLBACK_SESSION_ID || '(none)'}`)
-  }
-
-  return FALLBACK_SESSION_ID || (host.state?.focusedSessionId?.get?.() ?? host.state?.activeSessionId?.get?.() ?? null)
-}
-
-async function shellParams(command, refresh = false) {
-  const sessionId = await resolveSessionId(refresh)
-  return sessionId ? { command, session_id: sessionId } : { command }
-}
-
-/** One reader run with a single correction pass: if the door refuses the
- *  address (`invalid_params`), re-resolve the session from the backend and
- *  resend once. Never a loop. */
-async function shellRun(command) {
-  try {
-    return await host.request('shell.exec', await shellParams(command))
-  } catch (error) {
-    const text = String(error && error.message || error)
-
-    if (!/invalid_params/.test(text)) throw error
-
-    const params = await shellParams(command, true)
-    console.error(`[credits] retry after invalid_params :: ${JSON.stringify({ session_id: params.session_id || '(none)' })}`)
-
-    return await host.request('shell.exec', params)
-  }
-}
-
-/** One reader run: the scoped call list, or a thrown reason. Failures are
- *  logged with the command, so the desktop's own log carries the diagnosis
- *  (renderer console output lands in ~/.hermes/logs/desktop.log). */
-async function runCalls(scope) {
-  const command = `${CALLS_CMD} --limit ${FEED_LIMIT} --max-bytes ${FEED_BYTES}${scope}`
-
-  try {
-    const result = await shellRun(command)
-    const stdout = String(result?.stdout || '').trim()
-
-    if (!stdout) {
-      const detail = String(result?.stderr || '').trim().split('\n').slice(-2).join(' ')
-      throw new Error(detail || 'call reader produced no output')
-    }
-
-    let payload
-
-    try {
-      payload = JSON.parse(stdout)
-    } catch {
-      throw new Error(`unreadable reader output: ${stdout.slice(0, 160)}`)
-    }
-
-    if (payload.error) {
-      throw new Error(String(payload.error).slice(0, 200))
-    }
-
-    return payload
-  } catch (error) {
-    // console.error, not warn: only errors land in ~/.hermes/logs/desktop.log.
-    console.error(`[credits] call log read failed :: ${command} :: ${error?.message || error}`)
-    throw error
-  }
-}
-
-/** Poll the backend reader for this conversation's calls. Strictly scoped: a
- *  session-scoped read that finds nothing reports nothing — silently widening
- *  to every session put two conversations' rows under one heading. The wider
- *  view is available, but only when the user asks for it. */
-function useCalls(sessionId, wide) {
-  const scoped = sessionId && !wide
-  const scope = scoped ? ` --session ${sessionId}` : ''
-
-  return useQuery({
-    queryKey: [ID, 'calls', scoped ? sessionId : 'all'],
-    queryFn: async () => {
-      const payload = await runCalls(scope)
-      const answer = {
-        ...payload,
-        asked: sessionId || '',
-        scope: scoped ? 'session' : 'all',
-        at: Date.now()
-      }
-
-      noteUnpriced(answer)
-      rememberCalls(answer)
-      return answer
-    },
-    staleTime: 2_000,
-    refetchInterval: () => refetchDelay(),
-    // One retry: the failure this reader actually hits is a transient gateway
-    // door (a restart, or a turn holding the shell open), and the next poll is
-    // a full poll interval away — a lone retry beats two minutes of blank rows.
-    retry: 1,
-    retryDelay: 2_000
-  })
 }
 
 const EN = {
@@ -266,36 +72,25 @@ const EN = {
   balance: 'credits balance',
   quota: 'API key quota',
   usage: 'Usage',
-  budget: 'Monthly budget',
   // Values arrive already formatted by money(); adding "$" here doubled it.
   quotaRemaining: (have, of) => `${have} of ${of} remaining`,
-  resets: day => `resets ${day}`,
   usedPercent: used => `${used}% used`,
   refresh: 'Refresh',
   refreshing: 'Refreshing',
   updated: when => `updated ${when}`,
   cached: when => `last known ${when}`,
-  reader: 'reader',
-  backend: 'backend',
-  noSession: 'Waiting for the first reading — press Refresh.',
-  activity: 'Live calls',
-  live: 'live',
-  clear: 'clear',
-  pending: 'pricing…',
-  // Shown on hover over a `~$0.0017` row: OpenRouter's /generation lookup has
-  // no record of this call, so the price is tokens x the provider's own rate.
-  estTip: 'estimated from tokens × the provider rate',
-  feedEmpty: 'No API calls for this session in the log.',
-  otherSessions: 'all chats',
-  thisChat: 'this chat',
-  olderHidden: count => `+${count} older`,
+  backend: 'hermes',
+  noSession: 'Open or send in a chat to read its account limits.',
+  activity: 'Spend in this chat',
+  estTip: 'estimated by Hermes from the model price (no billed figure recorded)',
+  feedEmpty: 'No API calls recorded for this chat yet.',
+  olderHidden: count => `+${count} more`,
   noConversation: 'No conversation id yet — open or send in the chat you want read.',
-  feedFailed: 'Could not read the call log.',
-  notFresh: reason => `last known — gateway blocked${reason ? `: ${reason}` : ''}`,
+  feedFailed: 'Could not read the spend.',
+  notFresh: reason => `last known — ${reason}`,
   callsSummary: (count, total) => `${count} calls · ${total}`,
-  // A conversation's own calls are cheap; the delegations it spawned are the
-  // expensive part and live in subagent sessions of their own.
-  delegatedNote: (count, total) => `↳ ${count} delegated · ${total}`,
+  delegatedNote: (count, total) => `↳ ${count} delegated calls · ${total}`,
+  unpriced: count => `${count} unpriced`,
   failed: 'Could not read the balance.',
   reveal: 'Show credits pane'
 }
@@ -327,9 +122,7 @@ const CSS = `
 .hc-feed-live{font-size:10px;color:var(--ui-accent,var(--accent,#6ea8fe))}
 .hc-feed-live::before{content:'●';display:inline-block;margin-right:4px;animation:hc-pulse 1.4s ease-in-out infinite}
 @keyframes hc-pulse{0%,100%{opacity:1}50%{opacity:.25}}
-.hc-feed-scope{margin-left:auto;padding:0;border:0;background:none;color:var(--ui-text-quaternary);font-size:10px;cursor:pointer}
-.hc-feed-scope:hover{color:var(--ui-text-secondary)}
-.hc-feed-clear{padding:0 0 0 6px;border:0;background:none;color:var(--ui-text-quaternary);font-size:10px;cursor:pointer}
+.hc-feed-clear{margin-left:auto;padding:0 0 0 6px;border:0;background:none;color:var(--ui-text-quaternary);font-size:10px;cursor:pointer}
 .hc-feed-clear:hover{color:var(--ui-text-secondary)}
 .hc-feed{display:flex;flex-direction:column;max-height:260px;overflow:auto;margin:0 -4px}
 .hc-call{display:flex;flex-direction:column;gap:1px;padding:4px;border-left:2px solid transparent;border-radius:3px}
@@ -349,11 +142,8 @@ const CSS = `
 `
 
 // ── colors ─────────────────────────────────────────────────────────────────
-// The bar rendered as an invisible line on this app build: `--ui-accent` /
-// `--ui-stroke-secondary` did not reach the pane, and a `var()` fallback only
-// helps when the variable is UNDEFINED — an empty or self-referential token
-// still wins. Resolve the first real value and inline it; fall back to a
-// concrete color when no token yields one.
+// Resolve the first real token value and inline it; a `var()` fallback only
+// helps when the variable is undefined, which is not this app's failure mode.
 
 function resolvedToken() {
   try {
@@ -368,8 +158,6 @@ function resolvedToken() {
   return ''
 }
 
-/** Priority order, not "documented order": `--ui-accent` first, then the
- *  app-wide accent, then a literal that is guaranteed visible. */
 function accentColor() {
   return resolvedToken('--ui-accent', '--accent') || '#6ea8fe'
 }
@@ -378,14 +166,7 @@ function trackColor() {
   return resolvedToken('--ui-stroke-secondary', '--border') || 'rgba(127,127,140,.30)'
 }
 
-/** One-shot breadcrumb: renderer console output is the only channel that
- *  reaches ~/.hermes/logs/desktop.log. */
-const DIAG = { done: false, bars: false }
-
-// ── source 1: parse the backend's rendered lines ───────────────────────────
-// agent/account_usage.py::render_account_usage_lines produces human lines.
-// Pull the numbers out and keep the raw lines, so a format change degrades to
-// "show what the backend said" instead of an empty pane.
+// ── account limits: the gateway's own scoped RPC ───────────────────────────
 
 function parseAccountLines(lines) {
   const text = Array.isArray(lines) ? lines.filter(line => typeof line === 'string' && line.trim()) : []
@@ -400,8 +181,6 @@ function parseAccountLines(lines) {
 
   const balance = find(/Credits balance:\s*\$([0-9][0-9,]*\.?[0-9]*)/)
   const quota = find(/\$([0-9][0-9,.]*)\s+of\s+\$([0-9][0-9,.]*)\s+remaining/)
-  // The backend renders "<n>% remaining (<100-n>% used) • …": read the USED
-  // side, or the bar paints inverted.
   const remainingPercent = find(/([0-9]{1,3})%\s+remaining/)
   const usedPercent = find(/([0-9]{1,3})%\s+used/)
   const provider = find(/^Provider:\s*([a-z0-9._-]+)/i)
@@ -416,7 +195,7 @@ function parseAccountLines(lines) {
 
   return {
     source: 'backend',
-    provider: provider ? provider[1].toLowerCase() : '',
+    provider: provider ? provider[1].toLowerCase() : 'openrouter',
     balance: number(balance && balance[1]),
     quotaRemaining: number(quota && quota[1]),
     quotaLimit: number(quota && quota[2]),
@@ -430,160 +209,61 @@ function parseAccountLines(lines) {
   }
 }
 
-// ── source 2: this machine's key, straight to OpenRouter ───────────────────
-
-function num(value) {
-  const parsed = Number(value)
-  return Number.isFinite(parsed) ? parsed : null
-}
-
-/** Shape the reader's raw OpenRouter replies like the parsed backend lines. */
-function snapshotFromApi(credits, key) {
-  const total = num(credits.total_credits)
-  const spent = num(credits.total_usage)
-  const limit = num(key.limit)
-  const limitRemaining = num(key.limit_remaining)
-  // The workspace/free-tier guardrail, when the account has one: it applies
-  // BEFORE the raw balance, so its remaining is the number that bites.
-  const budget = key.effective_budget || {}
-  const budgetLimit = num(budget.limit_usd)
-  const budgetRemaining = num(budget.remaining_usd)
-  const parts = []
-
-  if (num(key.usage) !== null) parts.push(`$${num(key.usage).toFixed(2)} total`)
-  for (const [field, label] of [['usage_daily', 'today'], ['usage_weekly', 'this week'], ['usage_monthly', 'this month']]) {
-    if (num(key[field])) parts.push(`$${num(key[field]).toFixed(2)} ${label}`)
-  }
-
-  return {
-    source: 'reader',
-    provider: 'openrouter',
-    balance: total !== null && spent !== null ? Math.max(0, total - spent) : null,
-    quotaRemaining: limitRemaining,
-    quotaLimit: limit && limit > 0 ? limit : null,
-    quotaUsedPercent: limit && limit > 0 && limitRemaining !== null
-      ? Math.min(100, Math.max(0, ((limit - limitRemaining) / limit) * 100))
-      : null,
-    budgetRemaining: budgetRemaining,
-    budgetLimit: budgetLimit && budgetLimit > 0 ? budgetLimit : null,
-    budgetUsedPercent: budgetLimit && budgetLimit > 0 && budgetRemaining !== null
-      ? Math.min(100, Math.max(0, ((budgetLimit - budgetRemaining) / budgetLimit) * 100))
-      : null,
-    budgetReset: typeof budget.resets_at === 'string' ? budget.resets_at.slice(0, 10) : '',
-    usage: parts.join(' • '),
-    unavailable: '',
-    lines: [],
-    at: Date.now()
-  }
-}
-
-/** Run the backend reader over the gateway's shell door. The renderer never
- *  sees a credential: the child reads the backend host's .env itself, and
- *  `shell.exec` redacts the output before it crosses the RPC boundary. */
-async function readViaShell() {
-  try {
-    const result = await shellRun(READER_CMD)
-    const stdout = String(result?.stdout || '').trim()
-
-    if (!stdout) {
-      const detail = String(result?.stderr || '').trim().split('\n').slice(-2).join(' ')
-      throw new Error(detail || 'the backend reader produced no output')
-    }
-
-    let payload
-
-    try {
-      payload = JSON.parse(stdout)
-    } catch {
-      throw new Error(`unreadable reader output: ${stdout.slice(0, 160)}`)
-    }
-
-    if (payload.error) {
-      throw new Error(String(payload.error).slice(0, 200))
-    }
-
-    return snapshotFromApi(payload.credits || {}, payload.key || {})
-  } catch (error) {
-    console.error(`[credits] balance read failed :: ${READER_CMD} :: ${error?.message || error}`)
-    throw error
-  }
-}
-
-// ── shared state ───────────────────────────────────────────────────────────
+// ── shared state, scoped per connection and chat ───────────────────────────
 
 let store = null
+let rest = null
+let connection = ''
+let profile = ''
 
-function readCached() {
+/** Every cache key names the connection, profile and chat it belongs to: two
+ *  windows on two backends must never read each other's last snapshot. */
+function storageKey(kind, sessionId) {
+  return `${kind}:${connection || 'local'}:${profile || 'default'}:${sessionId || 'none'}`
+}
+
+function readCached(kind, sessionId) {
   try {
-    const cached = store?.get(CACHE_KEY, null)
+    const cached = store?.get(storageKey(kind, sessionId), null)
     return cached && typeof cached === 'object' && Number.isFinite(cached.at) ? cached : null
   } catch {
     return null
   }
 }
 
-function remember(snapshot) {
+function remember(kind, sessionId, payload) {
   try {
-    store?.set(CACHE_KEY, snapshot)
+    store?.set(storageKey(kind, sessionId), payload)
   } catch {
     // Persistence is a nicety; a failed write must never break the readout.
   }
 }
 
-function readCachedCalls() {
-  try {
-    const cached = store?.get(CALLS_CACHE_KEY, null)
-    return cached && Array.isArray(cached.calls) ? cached : null
-  } catch {
-    return null
-  }
+/** One `/usage` read from this plugin's own backend route. */
+async function readUsage(sessionId) {
+  if (!sessionId) throw new Error('no conversation id')
+  if (!rest) throw new Error('this plugin has no backend namespace')
+
+  const payload = await rest(`/usage?session_id=${encodeURIComponent(sessionId)}`)
+
+  if (!payload || typeof payload !== 'object') throw new Error('empty usage answer')
+  if (payload.error) throw new Error(String(payload.error).slice(0, 200))
+
+  return { ...payload, at: Date.now() }
 }
 
-function rememberCalls(payload) {
-  try {
-    store?.set(CALLS_CACHE_KEY, payload)
-  } catch {
-    // Same as above: the readout must survive a storage refusal.
-  }
-}
-
-function useCredits(sessionId) {
+function useAccount(sessionId) {
   return useQuery({
-    queryKey: [ID, 'usage', sessionId],
+    queryKey: [ID, 'account', connection, profile, sessionId || 'none'],
+    enabled: Boolean(sessionId),
     queryFn: async () => {
-      const failures = []
+      const result = await host.request('session.account_usage', { session_id: sessionId })
+      const parsed = parseAccountLines(result?.lines)
 
-      // Source 1, preferred: the reader, which is the only source that carries
-      // the MONTHLY BUDGET as well as the key quota. The backend's rendered
-      // lines below never include the budget, so preferring them made the
-      // budget bar appear, vanish and repaint between polls.
-      try {
-        const shell = await readViaShell()
-        remember(shell)
-        return shell
-      } catch (error) {
-        failures.push(error?.message || String(error))
-      }
+      if (!parsed) throw new Error('backend reported no account limits')
 
-      // Source 2: the backend's own rendered account lines, when there is a
-      // session to read through. Labelled `backend` in the header.
-      if (sessionId) {
-        try {
-          const result = await host.request('session.usage', { session_id: sessionId })
-          const parsed = parseAccountLines(result?.account_lines)
-
-          if (parsed) {
-            remember(parsed)
-            return parsed
-          }
-
-          failures.push('backend reported no account limits')
-        } catch (error) {
-          failures.push(`backend: ${error?.message || error}`)
-        }
-      }
-
-      throw new Error(failures.join(' · '))
+      remember('account', sessionId, parsed)
+      return parsed
     },
     staleTime: 30_000,
     refetchInterval: POLL_MS,
@@ -591,30 +271,36 @@ function useCredits(sessionId) {
   })
 }
 
-/** Runtime id of the chat to read the balance through. Both atoms are always
- *  subscribed — a conditional `useValue` is a hooks-order violation. */
-function useSessionId() {
-  const focused = useValue(host.state.focusedSessionId)
-  const active = useValue(host.state.activeSessionId)
-
-  return focused || active || null
+function useUsage(sessionId) {
+  return useQuery({
+    queryKey: [ID, 'usage', connection, profile, sessionId || 'none'],
+    enabled: Boolean(sessionId),
+    queryFn: async () => {
+      const payload = await readUsage(sessionId)
+      remember('usage', sessionId, payload)
+      return payload
+    },
+    staleTime: 5_000,
+    refetchInterval: USAGE_MS,
+    retry: 1,
+    retryDelay: 2_000
+  })
 }
 
-/** Durable ids only: agent.log records `20261013_130515_60c42a`, never a
- *  runtime handle like `a93bb39d`, so scoping with a runtime id can only ever
- *  match nothing. `raw` is kept for the breadcrumb, not for the query. */
+/** Only the focused chat, by its stored id. A runtime id is accepted for the
+ *  account RPC (which resolves it), never to pick some other session: the old
+ *  reader borrowed whatever session was live, and that is exactly what the
+ *  review asked to stop. */
 const DURABLE_ID = /^\d{8}_\d{6}_[0-9a-z]+$/i
 
-function useStoredSessionId() {
-  const focused = useValue(host.state.focusedStoredSessionId)
-  const runtime = useValue(host.state.focusedSessionId)
-  const active = useValue(host.state.activeSessionId)
-  const candidates = [focused, runtime, active].map(value => String(value || ''))
+function useFocusedStoredId() {
+  const stored = useValue(host.state.focusedStoredSessionId)
+  return String(stored || '')
+}
 
-  return {
-    id: candidates.find(value => DURABLE_ID.test(value)) || '',
-    raw: candidates.find(Boolean) || ''
-  }
+function useFocusedRuntimeId() {
+  const focused = useValue(host.state.focusedSessionId)
+  return focused || null
 }
 
 function ago(at) {
@@ -625,67 +311,56 @@ function ago(at) {
   return `${Math.round(minutes / 60)}h ago`
 }
 
-function money(value) {
-  return `$${value.toFixed(2)}`
-}
+// ── the spend list ─────────────────────────────────────────────────────────
 
-// ── the activity feed ──────────────────────────────────────────────────────
-
-function CallsFeed({ sessionId, rawSessionId }) {
+function SpendFeed({ sessionId }) {
   const t = usePluginI18n(ID)
   const busy = useValue(host.state.busy)
-  const [wide, setWide] = useState(false)
-  const query = useCalls(sessionId, wide)
-  const cached = readCachedCalls()
+  const live = useValue(host.state.focusedUsage)
+  const query = useUsage(sessionId)
+  const cached = readCached('usage', sessionId)
   const payload = query.data || cached || {}
-  const calls = payload.calls || []
-  const stale = !query.data && Boolean(cached)
-  const priced = calls.filter(call => Number.isFinite(call.cost))
-  const total = priced.reduce((sum, call) => sum + call.cost, 0)
-  // Scope totals come from the reader over EVERY matched row, so a delegation
-  // that sits mid-history still counts after the feed sheds its oldest rows.
-  const scopeTotal = Number.isFinite(payload.cost_total) ? payload.cost_total : total
-  const scopeCount = Number.isFinite(payload.calls_total) ? payload.calls_total : calls.length
-  const scopeEst = typeof payload.cost_est === 'boolean'
-    ? payload.cost_est
-    : priced.some(call => call.est)
-  // Any estimated row makes the sum an estimate too — say so on the total, not
-  // only on the individual rows.
-  const totalText = `${scopeEst ? '~' : ''}${price(scopeTotal)}`
-  const delegatedCalls = Number.isFinite(payload.delegated_calls) ? payload.delegated_calls : 0
-  const delegatedText = delegatedCalls
-    ? t('delegatedNote', delegatedCalls, `${scopeEst ? '~' : ''}${price(payload.delegated_cost || 0)}`)
+  const fresh = Boolean(query.data)
+  const detailed = payload.rows || []
+  // The streamed atom is the fallback: it is the gateway's own scoped usage
+  // for the focused chat, so the pane still answers when the Python half is
+  // not enabled. One aggregate row, clearly the fallback shape.
+  const liveRow = live && Number(live.calls) > 0
+    ? {
+        key: 'live', session: sessionId || 'live', model: live.model || '',
+        provider: live.provider || '', task: '', calls: Number(live.calls),
+        in: Number(live.input) || 0, out: Number(live.output) || 0,
+        cache_read: Number(live.cache_read) || 0,
+        cache_pct: Number.isFinite(live.cache_hit_pct) ? live.cache_hit_pct : null,
+        cost: Number.isFinite(live.cost_usd) ? live.cost_usd : null,
+        est: live.cost_status === 'estimated'
+      }
     : null
-  const allScope = payload.scope === 'all'
-
-  // One breadcrumb per app run: which accent token this build actually exposes,
-  // and which id the reader is being scoped to.
-  if (!DIAG.done) {
-    DIAG.done = true
-    console.error(`[credits] diag :: accent=${resolvedToken('--ui-accent') || '(unset)'} accentApp=${resolvedToken('--accent') || '(unset)'} track=${resolvedToken('--ui-stroke-secondary') || '(unset)'} border=${resolvedToken('--border') || '(unset)'} stored=${sessionId || '(none)'} raw=${rawSessionId || '(none)'} wide=${wide} calls=${calls.length}`)
+  const rows = detailed.length ? detailed : (liveRow ? [liveRow] : [])
+  const totals = detailed.length ? (payload.totals || {}) : {
+    calls: liveRow?.calls || 0,
+    cost: liveRow?.cost || 0,
+    estimated: Boolean(liveRow?.est),
+    delegated_calls: 0,
+    delegated_cost: 0
   }
+  const costTotal = Number.isFinite(totals.cost) ? totals.cost : 0
+  const totalText = `${totals.estimated ? '~' : ''}${price(costTotal) || '$0'}`
+  const delegated = Number.isFinite(totals.delegated_calls) && totals.delegated_calls > 0
+    ? t('delegatedNote', totals.delegated_calls, `${totals.estimated ? '~' : ''}${price(totals.delegated_cost || 0)}`)
+    : null
 
   const head = jsxs('div', { className: 'hc-feed-head', children: [
     jsx('span', { className: 'hc-feed-title', children: t('activity') }),
-    busy ? jsx('span', { className: 'hc-feed-live', children: t('live') }) : null,
-    stale ? jsx('span', { className: 'hc-note', children: t('notFresh', query.error ? oneLine(String(query.error.message || ''), 60) : '') }) : null,
-    calls.length
-      ? jsx('span', { className: 'hc-note', children: t('callsSummary', scopeCount, totalText) })
-      : null,
-    delegatedText
-      ? jsx('span', { className: 'hc-note hc-delegated', children: delegatedText })
-      : null,
-    payload.dropped ? jsx('span', { className: 'hc-note', children: t('olderHidden', payload.dropped) }) : null,
-    jsx('button', {
-      className: 'hc-feed-scope',
-      type: 'button',
-      onClick: () => setWide(value => !value),
-      children: allScope ? t('otherSessions') : t('thisChat')
-    }),
+    busy ? jsx('span', { className: 'hc-feed-live', children: 'live' }) : null,
+    fresh || liveRow ? null : jsx('span', { className: 'hc-note', children: t('notFresh', oneLine(String(query.error?.message || ''), 60)) }),
+    rows.length ? jsx('span', { className: 'hc-note', children: t('callsSummary', totals.calls || 0, totalText) }) : null,
+    delegated ? jsx('span', { className: 'hc-note hc-delegated', children: delegated }) : null,
+    totals.unpriced ? jsx('span', { className: 'hc-note', children: t('unpriced', totals.unpriced) }) : null,
     jsx('button', {
       className: 'hc-feed-clear',
       type: 'button',
-      disabled: query.isFetching,
+      disabled: query.isFetching || !sessionId,
       onClick: () => void query.refetch(),
       children: query.isFetching ? '…' : t('refresh')
     })
@@ -693,43 +368,32 @@ function CallsFeed({ sessionId, rawSessionId }) {
 
   let list
 
-  if (query.isError && !calls.length) {
+  if (!sessionId) {
+    list = jsx('span', { className: 'hc-note', children: t('noConversation') })
+  } else if (query.isError && !rows.length) {
     list = jsxs('div', { children: [
       jsx('span', { className: 'hc-note', children: t('feedFailed') }),
       jsx('code', { className: 'hc-raw', children: String(query.error?.message || '').slice(0, 240) })
     ] })
-  } else if (!calls.length) {
-    list = jsxs('div', { children: [
-      jsx('span', {
-        className: 'hc-note',
-        children: query.isFetching
-          ? t('refreshing')
-          : (sessionId || allScope ? t('feedEmpty') : t('noConversation'))
-      }),
-      jsx('code', {
-        className: 'hc-raw',
-        children: `session=${payload.asked || rawSessionId || 'none'}\nscope=${payload.scope || '?'}\nlog=${payload.log || '?'}\ncalls in tail=${payload.scanned ?? '?'}`
-      })
-    ] })
+  } else if (!rows.length) {
+    list = jsx('span', { className: 'hc-note', children: query.isFetching ? t('refreshing') : t('feedEmpty') })
   } else {
-    list = jsx('div', { className: 'hc-feed', children: calls.map(call => jsxs('div', {
-      'data-priced': Number.isFinite(call.cost) ? (call.est ? 'est' : 'yes') : 'no',
+    list = jsx('div', { className: 'hc-feed', children: rows.map(row => jsxs('div', {
+      'data-priced': Number.isFinite(row.cost) ? (row.est ? 'est' : 'yes') : 'no',
       className: 'hc-call',
       children: [
         jsxs('div', { className: 'hc-call-top', children: [
-          jsx('span', { className: 'hc-call-time', children: callTime(call.at) }),
-          jsx('span', { className: 'hc-call-model', children: shortModel(call.model) }),
+          jsx('span', { className: 'hc-call-time', children: row.sub ? '↳' : '' }),
+          jsx('span', { className: 'hc-call-model', children: shortModel(row.model) }),
           jsx('span', {
             className: 'hc-call-cost',
-            title: call.est ? t('estTip') : undefined,
-            children: Number.isFinite(call.cost)
-              ? `${call.est ? '~' : ''}${price(call.cost)}`
-              : t('pending')
+            title: row.est ? t('estTip') : undefined,
+            children: Number.isFinite(row.cost) ? `${row.est ? '~' : ''}${price(row.cost)}` : '—'
           })
         ] }),
-        jsx('span', { className: 'hc-call-stats', children: callStats(call) })
+        jsx('span', { className: 'hc-call-stats', children: rowStats(row) })
       ]
-    }, `${call.gen}`)) })
+    }, row.key + row.session)) })
   }
 
   return jsxs('div', { className: 'hc-feed-wrap', 'data-tour': 'credits-feed', children: [head, list] })
@@ -739,43 +403,12 @@ function CallsFeed({ sessionId, rawSessionId }) {
 
 function CreditsPane() {
   const t = usePluginI18n(ID)
-  const sessionId = useSessionId()
-  const stored = useStoredSessionId()
-  const query = useCredits(sessionId)
-  const snapshot = query.data || readCached()
+  const runtimeId = useFocusedRuntimeId()
+  const storedId = useFocusedStoredId()
+  const sessionId = storedId && DURABLE_ID.test(storedId) ? storedId : ''
+  const query = useAccount(runtimeId)
+  const snapshot = query.data || readCached('account', runtimeId)
   const fresh = Boolean(query.data)
-
-  useEffect(() => {
-    // The pane can mount, unmount and remount while the layout settles; poll for
-    // the bars instead of firing once on mount, or the probe gets cleared by a
-    // cleanup before it ever measures anything.
-    const started = Date.now()
-    const timer = window.setInterval(() => {
-      const nodes = Array.from(document.querySelectorAll('.hc-bar, .hc-bar-fill'))
-
-      if (!nodes.length && Date.now() - started < 10_000) return
-      window.clearInterval(timer)
-      if (DIAG.bars) return
-      DIAG.bars = true
-
-      try {
-        const detail = nodes.map(node => {
-          const rect = node.getBoundingClientRect()
-          const style = getComputedStyle(node)
-          return `${node.className}[w=${Math.round(rect.width)} h=${Math.round(rect.height)} bg=${String(style.background).slice(0, 44)} inline=${String(node.getAttribute('style') || '').slice(0, 72)}]`
-        }).join(' | ')
-        const empty = nodes.filter(node => node.className === 'hc-bar-fill' && Math.round(node.getBoundingClientRect().width) === 0)
-
-        if (nodes.length && !empty.length) return
-
-        console.error(`[credits] bars warn :: source=${snapshot?.source || 'none'} quotaLimit=${snapshot?.quotaLimit} quotaRemaining=${snapshot?.quotaRemaining} quotaUsed=${snapshot?.quotaUsedPercent} budgetLimit=${snapshot?.budgetLimit} budgetRemaining=${snapshot?.budgetRemaining} budgetUsed=${snapshot?.budgetUsedPercent} nodes=${nodes.length} ${detail}`)
-      } catch (error) {
-        console.error(`[credits] bars probe failed :: ${error?.message || error}`)
-      }
-    }, 500)
-
-    return () => window.clearInterval(timer)
-  }, [snapshot])
 
   const header = jsxs('div', { className: 'hc-head', children: [
     jsx('span', { className: 'hc-title', children: t('pane') }),
@@ -787,7 +420,7 @@ function CreditsPane() {
     jsx('button', {
       className: 'hc-action',
       type: 'button',
-      disabled: query.isFetching,
+      disabled: query.isFetching || !runtimeId,
       onClick: () => void query.refetch(),
       children: query.isFetching ? jsx(GlyphSpinner, { ariaLabel: t('refreshing') }) : t('refresh')
     }),
@@ -799,7 +432,9 @@ function CreditsPane() {
 
   let body
 
-  if (!snapshot && query.isError) {
+  if (!runtimeId) {
+    body = jsx('span', { className: 'hc-note', children: t('noSession') })
+  } else if (!snapshot && query.isError) {
     body = jsxs('div', { className: 'hc-block', children: [
       jsx('span', { className: 'hc-note', children: t('failed') }),
       jsx('code', { className: 'hc-raw', children: String(query.error?.message || '').slice(0, 320) })
@@ -839,28 +474,6 @@ function CreditsPane() {
       ] }))
     }
 
-    if (snapshot.budgetLimit && Number.isFinite(snapshot.budgetUsedPercent)) {
-      const percent = snapshot.budgetUsedPercent
-
-      children.push(jsxs('div', { className: 'hc-block', children: [
-        jsx('div', { className: 'hc-split', children: [
-          jsx('span', { className: 'hc-key', children: t('budget') }),
-          jsx('span', { className: 'hc-note', children: t('usedPercent', Math.round(percent)) })
-        ] }),
-        jsx('div', { className: 'hc-bar', style: { background: trackColor() }, children: jsx('div', {
-          className: 'hc-bar-fill',
-          style: { width: `${Math.min(100, Math.max(0, percent))}%`, background: accentColor() }
-        }) }),
-        jsx('span', {
-          className: 'hc-note',
-          children: [
-            t('quotaRemaining', money(snapshot.budgetRemaining), money(snapshot.budgetLimit)),
-            snapshot.budgetReset ? ` • ${t('resets', snapshot.budgetReset)}` : ''
-          ].join('')
-        })
-      ] }))
-    }
-
     if (snapshot.usage) {
       children.push(jsxs('div', { className: 'hc-block', children: [
         jsx('span', { className: 'hc-key', children: t('usage') }),
@@ -868,18 +481,18 @@ function CreditsPane() {
       ] }))
     }
 
-    // Anything the backend explained or handed over that this pane does not
-    // model — shown, not swallowed.
+    // Anything the backend explained that this pane does not model — shown,
+    // not swallowed.
     if (snapshot.unavailable) {
       children.push(jsx('span', { className: 'hc-note', children: snapshot.unavailable }))
     }
 
-    const rest = (snapshot.lines || []).filter(
+    const extraLines = (snapshot.lines || []).filter(
       line => !/^API key usage:|^Unavailable:|^API key quota:|^Credits balance:/i.test(line)
     )
 
-    if (rest.length) {
-      children.push(jsx('div', { className: 'hc-list', children: rest.map((line, index) => jsx('span', { children: line }, index)) }))
+    if (extraLines.length) {
+      children.push(jsx('div', { className: 'hc-list', children: extraLines.map((line, index) => jsx('span', { children: line }, index)) }))
     }
 
     if (!fresh) {
@@ -892,7 +505,7 @@ function CreditsPane() {
   return jsxs('div', {
     className: 'hc-pane',
     'data-tour': 'credits-pane',
-    children: [header, body, jsx(CallsFeed, { sessionId: stored.id, rawSessionId: stored.raw }), footer]
+    children: [header, body, jsx(SpendFeed, { sessionId }), footer]
   })
 }
 
@@ -900,9 +513,9 @@ function CreditsPane() {
 
 function CreditsChip() {
   const t = usePluginI18n(ID)
-  const sessionId = useSessionId()
-  const query = useCredits(sessionId)
-  const snapshot = query.data || readCached()
+  const runtimeId = useFocusedRuntimeId()
+  const query = useAccount(runtimeId)
+  const snapshot = query.data || readCached('account', runtimeId)
 
   const label = Number.isFinite(snapshot?.balance)
     ? money(snapshot.balance)
@@ -927,14 +540,14 @@ function CreditsChip() {
 export default {
   id: ID,
   name: 'Credits',
-  description: 'OpenRouter credits balance and API-key quota: a statusbar chip plus a dockable pane.',
+  description: 'OpenRouter credits balance, API-key quota and this chat’s spend: a statusbar chip plus a dockable pane.',
   register(ctx) {
     store = ctx.storage
+    rest = ctx.rest?.bind(ctx) || null
+    connection = String(host.state.connectionId?.get?.() || '')
+    profile = String(host.state.profile?.get?.() || '')
     ctx.i18n.register({ en: EN })
 
-    // The call log is read from the backend (agent.log + OpenRouter pricing),
-    // not from the gateway event stream: events carry tool names, never the
-    // model that was billed or what the call cost.
     const style = document.createElement('style')
     style.textContent = CSS
     document.head.append(style)

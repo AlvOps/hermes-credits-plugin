@@ -1,8 +1,10 @@
 name: credits
 description: >-
   OpenRouter credits inside the Hermes desktop app: a statusbar chip with the live
-  balance, and a dockable pane showing the API-key quota, the monthly budget, and
-  a per-conversation call log with the billed price of every API call. A
-  conversation's delegated subagent calls are attributed to it and shown as
-  `↳ N delegated · ~$X`, so the log covers the work the chat actually spawned.
-version: "1.1.0"
+  balance, and a dockable pane showing the API-key quota, the usage roll-up and the
+  focused chat's spend per model — including the calls its explicitly spawned
+  subagents made, attributed through the store's own delegate lineage. Balance and
+  limits come from the gateway's scoped `session.account_usage`; spend comes from a
+  plugin-scoped route over the profile's conversation store. No `.env` reads, no
+  shell door, no OpenRouter calls of the plugin's own, no borrowed sessions.
+version: "1.2.0"

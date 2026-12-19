@@ -125,9 +125,71 @@ function callStats(call) {
 /** `shell.exec` rides the canonical dispatcher, which refuses a call without
  *  `session_id` (4001 invalid_params) — the focused chat's runtime id must go
  *  with the command. A fresh draft has no id yet, so it is omitted there. */
-function shellParams(command) {
-  const sessionId = host.state?.focusedSessionId?.get?.() ?? host.state?.activeSessionId?.get?.() ?? null
+/** The desktop addresses `shell.exec` with the focused chat's RUNTIME id; a
+ *  draft, a freshly resumed session or a build whose focus atom has not
+ *  settled hands us null, and the canonical dispatcher then refuses with
+ *  `invalid_params` (the pane falls back to its stale snapshot, which reads
+ *  as "the plugin is broken"). Ask the gateway which chats are live and use
+ *  the current one — the readers only need a session to run under, not this
+ *  conversation's identity. */
+let FALLBACK_SESSION_ID = null
+let ID_DIAG = false
+
+/** Live sessions as the BACKEND knows them (runtime ids). The desktop's focus
+ *  atom can hand back an id from another connection's namespace (`local-…`)
+ *  or none at all; shell.exec is refused with `invalid_params` for both.
+ *  A chat is a chat, and the readers only need one to run under. */
+async function activeSessionIds() {
+  try {
+    const stored = host.state?.focusedStoredSessionId?.get?.() ?? null
+    const result = await host.request('session.active_list', { current_session_id: stored || null })
+    const rows = Array.isArray(result?.sessions) ? result.sessions : []
+
+    return rows.filter(row => row?.id && row?.status !== 'closed')
+  } catch (error) {
+    console.error(`[credits] active_list failed :: ${String(error && error.message || error)}`)
+    return []
+  }
+}
+
+async function resolveSessionId(refresh = false) {
+  if (!refresh && FALLBACK_SESSION_ID) return FALLBACK_SESSION_ID
+
+  const rows = await activeSessionIds()
+  const pick = rows.find(row => row.current) || rows[0] || null
+
+  if (pick?.id) FALLBACK_SESSION_ID = String(pick.id)
+
+  if (!ID_DIAG) {
+    ID_DIAG = true
+    const focus = host.state?.focusedSessionId?.get?.() ?? null
+    console.error(`[credits] session ids :: focus=${focus || '(none)'} active_list=${rows.map(r => `${r.current ? '*' : ''}${r.id}`).join(',') || '(none)'} pick=${FALLBACK_SESSION_ID || '(none)'}`)
+  }
+
+  return FALLBACK_SESSION_ID || (host.state?.focusedSessionId?.get?.() ?? host.state?.activeSessionId?.get?.() ?? null)
+}
+
+async function shellParams(command, refresh = false) {
+  const sessionId = await resolveSessionId(refresh)
   return sessionId ? { command, session_id: sessionId } : { command }
+}
+
+/** One reader run with a single correction pass: if the door refuses the
+ *  address (`invalid_params`), re-resolve the session from the backend and
+ *  resend once. Never a loop. */
+async function shellRun(command) {
+  try {
+    return await host.request('shell.exec', await shellParams(command))
+  } catch (error) {
+    const text = String(error && error.message || error)
+
+    if (!/invalid_params/.test(text)) throw error
+
+    const params = await shellParams(command, true)
+    console.error(`[credits] retry after invalid_params :: ${JSON.stringify({ session_id: params.session_id || '(none)' })}`)
+
+    return await host.request('shell.exec', params)
+  }
 }
 
 /** One reader run: the scoped call list, or a thrown reason. Failures are
@@ -137,7 +199,7 @@ async function runCalls(scope) {
   const command = `${CALLS_CMD} --limit ${FEED_LIMIT} --max-bytes ${FEED_BYTES}${scope}`
 
   try {
-    const result = await host.request('shell.exec', shellParams(command))
+    const result = await shellRun(command)
     const stdout = String(result?.stdout || '').trim()
 
     if (!stdout) {
@@ -416,7 +478,7 @@ function snapshotFromApi(credits, key) {
  *  `shell.exec` redacts the output before it crosses the RPC boundary. */
 async function readViaShell() {
   try {
-    const result = await host.request('shell.exec', shellParams(READER_CMD))
+    const result = await shellRun(READER_CMD)
     const stdout = String(result?.stdout || '').trim()
 
     if (!stdout) {

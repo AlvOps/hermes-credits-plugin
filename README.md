@@ -7,21 +7,39 @@ API call.
 
 ```
 plugin.js               →  $HERMES_HOME/desktop-plugins/credits/plugin.js   (desktop host)
-openrouter-credits.py   →  $HERMES_HOME/bin/openrouter-credits.py           (backend host)
-openrouter-calls.py     →  $HERMES_HOME/bin/openrouter-calls.py             (backend host)
-openrouter-calibrate.py →  $HERMES_HOME/bin/openrouter-calibrate.py         (backend host)
+plugin.yaml             →  catalog metadata (name, description, version)
+backend/openrouter-credits.py   →  $HERMES_HOME/bin/openrouter-credits.py    (backend host)
+backend/openrouter-calls.py     →  $HERMES_HOME/bin/openrouter-calls.py      (backend host)
+backend/openrouter-calibrate.py →  $HERMES_HOME/bin/openrouter-calibrate.py  (backend host)
 ```
 
 ## Install
 
-1. Copy `plugin.js` to `$HERMES_HOME/desktop-plugins/credits/plugin.js` on the
-   machine running the Hermes desktop app (`~/.hermes/desktop-plugins/credits/`
-   by default). The app watches that directory and hot-reloads on save, so no
-   app restart is needed. Fallback: ⌘K → **Reload desktop plugins**.
-2. Copy the two `*.py` scripts to `$HERMES_HOME/bin/` on the **backend** host
-   (the one `hermes serve` runs on — the same host whose `~/.hermes/.env` holds
-   `OPENROUTER_API_KEY`). The plugin runs them over the gateway's shell door,
-   so they execute there, not on the desktop machine.
+### Desktop app (plugin half)
+
+`plugin.js` sits at the repo root, which is the layout the Hermes desktop
+installer looks for (`plugin.js`, else `desktop/plugin.js`), so the repo can be
+installed straight from its Git URL: **Settings → Plugins → Install from Git** →
+`https://github.com/AlvOps/hermes-credits-plugin`. It is a desktop-only plugin
+(`plugin.yaml` is metadata, not an agent package), so nothing lands in the
+agent profile.
+
+By hand: copy `plugin.js` to `$HERMES_HOME/desktop-plugins/credits/plugin.js` on
+the machine running the desktop app (`~/.hermes/desktop-plugins/credits/` by
+default). The app watches that directory and hot-reloads on save, so no restart
+is needed. Fallback: ⌘K → **Reload desktop plugins**.
+
+### Backend host (the readers)
+
+Copy the three `*.py` scripts to `$HERMES_HOME/bin/` on the **backend** host
+(the one `hermes serve` runs on — the same host whose `~/.hermes/.env` holds
+`OPENROUTER_API_KEY`). The plugin runs them over the gateway's shell door, so
+they execute there, not on the desktop machine:
+
+```bash
+install -m 0755 backend/openrouter-{credits,calls,calibrate}.py ~/.hermes/bin/
+python3 ~/.hermes/bin/openrouter-calibrate.py   # fit billed rates from our own invoices
+```
 
 No dependencies beyond the Python standard library. No credential ever crosses
 into the renderer: the scripts read `OPENROUTER_API_KEY` / `OPENROUTER_BASE_URL`

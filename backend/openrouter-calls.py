@@ -43,6 +43,7 @@ import re
 import sys
 import time
 import urllib.request
+from datetime import datetime
 
 HOME = os.path.expanduser("~")
 HERMES = os.path.join(HOME, ".hermes")
@@ -57,11 +58,62 @@ RATE_KEYS = ("prompt", "completion", "input_cache_read")
 CALL_RE = re.compile(
     r"^(?P<ts>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+\s+\w+\s+\[(?P<session>[^\]]*)\].*?"
     r"API call #(?P<n>\d+): model=(?P<model>\S+) provider=(?P<provider>\S+) "
-    r"in=(?P<in>\d+) out=(?P<out>\d+) total=(?P<total>\d+) latency=(?P<latency>[\d.]+)s"
-    r"(?: cache=(?P<cache_read>\d+)/(?P<cache_total>\d+) \((?P<cache_pct>\d+)%\))?"
-    r" id=(?P<gen>gen-\S+)"
-    r"(?: upstream=(?P<upstream>\S+))?"
+    r"in=(?P<in>\d+) out=(?P<out>\d+) total=(?P<total>\d+) latency=(?P<latency>[\d.]+)s "
+    r"(?P<extras>.*)$"
 )
+
+# The key/value tail of an ``API call`` line is not fixed: a plain call carries
+# ``id=gen-…`` right after the latency, while a delegated subagent's line puts
+# ``write=…`` there too and appends ``hdr=``/``ttfb=``/``ttft=``. Matching the
+# tail positionally dropped every subagent call on the floor — the pane showed
+# a conversation's own spend and silently omitted what its delegations cost.
+EXTRA_RES = (
+    ("gen", re.compile(r"\bid=(?P<gen>gen-\S+)")),
+    ("upstream", re.compile(r"\bupstream=(?P<upstream>\S+)")),
+)
+CACHE_RE = re.compile(r"\bcache=(?P<read>\d+)/(?P<total>\d+) \((?P<pct>\d+)%\)")
+
+
+def parse_call(line: str):
+    """One normalized API-call row, or None when the line is not a priced call."""
+    hit = CALL_RE.match(line)
+
+    if not hit:
+        return None
+
+    row = hit.groupdict()
+    extras = row.get("extras") or ""
+
+    for key, pattern in EXTRA_RES:
+        found = pattern.search(extras)
+        row[key] = found.group(key) if found else ""
+
+    cache = CACHE_RE.search(extras)
+    row["cache_read"] = cache.group("read") if cache else ""
+    row["cache_pct"] = cache.group("pct") if cache else ""
+
+    # A row with no generation id cannot be priced from either source; the
+    # agent logged a call it never finished, so it is not spend.
+    return row if row.get("gen") else None
+
+# A delegated subagent is its own session: it logs under a fresh durable id
+# (`20261219_203808_325a46`, ``platform=subagent``) that the chat's own id will
+# never match, so scoping to a conversation hid every delegation's spend. The
+# log carries no parent->child edge, but the two events that bracket the spawn
+# are both in it: the parent's `delegate_task` call and the child's first
+# `conversation turn` line. Attribution is therefore temporal — a subagent
+# session that starts within DELEGATE_WINDOW of a delegate_task call in the
+# requested session is charged to it.
+DELEGATE_RE = re.compile(
+    r"^(?P<ts>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+\s+\w+\s+\[(?P<session>[^\]]*)\].*"
+    r"tool delegate_task completed"
+)
+SUBAGENT_RE = re.compile(
+    r"^(?P<ts>\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+\s+\w+\s+\[(?P<session>[^\]]*)\].*"
+    r"conversation turn: .*platform=subagent"
+)
+DELEGATE_WINDOW = 300.0
+MAX_ROWS = 400  # memory ceiling for one run; NOT a display limit
 
 
 def read_env() -> dict:
@@ -270,6 +322,53 @@ def estimate(row: dict, table: dict, fitted: dict) -> float:
     return total
 
 
+def delegated_sessions(lines, wanted: str, window: float = DELEGATE_WINDOW) -> dict:
+    """Subagent sessions a conversation spawned, by time bracket.
+
+    ``{child_session: parent_session}`` for every ``platform=subagent`` session
+    whose first turn starts within ``window`` seconds of one of ``wanted``'s
+    ``delegate_task`` calls. Best-effort by design: the log records no explicit
+    edge, so a subagent from a *different* chat that fires in the same five
+    minutes would be mis-attributed — cheap to accept for a readout that also
+    lets the user widen to ``all chats``.
+    """
+    def stamp(value: str):
+        try:
+            return datetime.strptime(value, "%Y-%m-%d %H:%M:%S").timestamp()
+        except ValueError:
+            return None
+
+    parents = []
+    children: dict[str, float] = {}
+
+    for line in lines:
+        hit = DELEGATE_RE.match(line)
+        if hit and (hit.group("session") == wanted or wanted.endswith(hit.group("session"))):
+            moment = stamp(hit.group("ts"))
+            if moment is not None:
+                parents.append(moment)
+            continue
+
+        hit = SUBAGENT_RE.match(line)
+        if hit:
+            moment = stamp(hit.group("ts"))
+            child = hit.group("session")
+            # Keep the FIRST turn of each child: later turns would let one
+            # long-running subagent re-qualify against a newer delegate call.
+            if moment is not None and child not in children:
+                children[child] = moment
+
+    if not wanted or not parents:
+        return {}
+
+    picked = {}
+    for child, moment in children.items():
+        gap = min((moment - parent for parent in parents if moment >= parent), default=None)
+        if gap is not None and gap <= window:
+            picked[child] = wanted
+    return picked
+
+
 def normalize_session(value: str) -> str:
     """Clients hand over runtime ids that may carry a profile/connection prefix
     (`default:20261013_130515_60c42a`, `conn:abc:...`) or quotes; the log only
@@ -296,23 +395,28 @@ def main() -> int:
     base_url = (env.get("OPENROUTER_BASE_URL") or DEFAULT_BASE).rstrip("/")
 
     wanted = normalize_session(args.session)
-    calls = []
+    rows = []
     tokens = {}
     seen = set()
     lines = tail_lines(args.log)
+    delegated = delegated_sessions(lines, wanted)
     scanned = 0
     matched = 0
 
+    # Scan past --limit: the scope TOTAL must cover the whole conversation, and
+    # a delegation's rows sit mid-history, not at the head where --limit stops.
+    # MAX_ROWS is the memory ceiling, not a display choice.
     for line in reversed(lines):
-        match = CALL_RE.match(line)
+        row = parse_call(line)
 
-        if not match:
+        if not row:
             continue
 
         scanned += 1
-        row = match.groupdict()
 
-        if wanted and row["session"] != wanted and not wanted.endswith(row["session"]):
+        is_child = row["session"] in delegated
+
+        if wanted and not is_child and row["session"] != wanted and not wanted.endswith(row["session"]):
             continue
 
         matched += 1
@@ -322,7 +426,7 @@ def main() -> int:
 
         seen.add(row["gen"])
         tokens[row["gen"]] = int(row["cache_read"]) if row["cache_read"] else 0
-        calls.append({
+        record = {
             "at": row["ts"],
             "session": row["session"],
             "model": row["model"],
@@ -333,16 +437,21 @@ def main() -> int:
             "cache_pct": int(row["cache_pct"]) if row["cache_pct"] else 0,
             "gen": row["gen"],
             "cost": None,
-        })
+        }
 
-        if len(calls) >= args.limit:
+        if is_child:
+            record["sub"] = True
+
+        rows.append(record)
+
+        if len(rows) >= MAX_ROWS:
             break
 
     exact_cache = load_json(CACHE_PATH)
     fetched = 0
     deadline = time.monotonic() + args.budget
 
-    for call in calls:
+    for call in rows:
         known = exact_cache.get(call["gen"])
 
         if isinstance(known, dict) and isinstance(known.get("cost"), (int, float)):
@@ -367,7 +476,7 @@ def main() -> int:
 
     # Whatever /generation could not price gets the local estimate instead, so
     # no row is left saying "pricing…" for a rate OpenRouter has published.
-    pending = [call for call in calls if not isinstance(call["cost"], (int, float))]
+    pending = [call for call in rows if not isinstance(call["cost"], (int, float))]
     table = load_pricing([call["model"] for call in pending], api_key, base_url, args.price_ttl)
     fitted = load_json(FIT_PATH).get("rates")
     fitted = fitted if isinstance(fitted, dict) else {}
@@ -384,14 +493,25 @@ def main() -> int:
             call["est"] = True
             estimated += 1
 
+    priced_rows = [call for call in rows if isinstance(call["cost"], (int, float))]
+    sub_rows = [call for call in priced_rows if call.get("sub")]
+
     meta = {
-        "priced": sum(1 for call in calls if isinstance(call["cost"], (int, float))),
+        "priced": len(priced_rows),
         "estimated": estimated,
-        "exact": sum(1 for call in calls
-                     if isinstance(call["cost"], (int, float)) and not call.get("est")),
+        "exact": sum(1 for call in priced_rows if not call.get("est")),
         "scanned": scanned,
         "matched": matched,
+        # Scope totals over EVERY row, not the ones that fit in the payload: a
+        # delegation's spend sits mid-history and must not vanish when the feed
+        # sheds its oldest rows.
+        "calls_total": len(rows),
+        "cost_total": round(sum(call["cost"] for call in priced_rows), 6),
+        "cost_est": any(call.get("est") for call in priced_rows),
+        "delegated_calls": len(sub_rows),
+        "delegated_cost": round(sum(call["cost"] for call in sub_rows), 6),
         "sessions": sorted({match.group("session") for match in (CALL_RE.match(line) for line in lines) if match})[:8],
+        "delegated": sorted(delegated)[:4],
         "log": args.log,
         "error": env.get("error") if env.get("error") else ("" if api_key else "no OPENROUTER_API_KEY on the backend"),
     }
@@ -399,8 +519,8 @@ def main() -> int:
     # Newest-first, then shed the oldest rows until the encoded body fits the
     # gateway's stdout tail. Always keep at least one row: a short answer beats
     # a truncated one, and ``dropped`` says how many are missing.
-    kept = list(calls)
-    dropped = 0
+    kept = list(rows[:args.limit])
+    dropped = max(0, len(rows) - len(kept))
 
     while True:
         payload = {"calls": kept, "dropped": dropped, **meta}

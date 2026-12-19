@@ -293,6 +293,9 @@ const EN = {
   feedFailed: 'Could not read the call log.',
   notFresh: reason => `last known — gateway blocked${reason ? `: ${reason}` : ''}`,
   callsSummary: (count, total) => `${count} calls · ${total}`,
+  // A conversation's own calls are cheap; the delegations it spawned are the
+  // expensive part and live in subagent sessions of their own.
+  delegatedNote: (count, total) => `↳ ${count} delegated · ${total}`,
   failed: 'Could not read the balance.',
   reveal: 'Show credits pane'
 }
@@ -310,6 +313,7 @@ const CSS = `
 .hc-split{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-size:11px}
 .hc-key{color:var(--ui-text-tertiary)}
 .hc-note{font-size:11px;color:var(--ui-text-quaternary)}
+.hc-delegated{font-size:11px;color:var(--ui-text-quaternary);opacity:.9}
 .hc-raw{display:block;font-family:var(--font-mono,monospace);font-size:10px;line-height:14px;color:var(--ui-text-quaternary);white-space:pre-wrap;word-break:break-word}
 .hc-list{display:flex;flex-direction:column;gap:2px;font-size:11px;color:var(--ui-text-tertiary)}
 .hc-foot{display:flex;align-items:center;gap:8px;margin-top:auto;padding-top:6px}
@@ -638,9 +642,20 @@ function CallsFeed({ sessionId, rawSessionId }) {
   const stale = !query.data && Boolean(cached)
   const priced = calls.filter(call => Number.isFinite(call.cost))
   const total = priced.reduce((sum, call) => sum + call.cost, 0)
+  // Scope totals come from the reader over EVERY matched row, so a delegation
+  // that sits mid-history still counts after the feed sheds its oldest rows.
+  const scopeTotal = Number.isFinite(payload.cost_total) ? payload.cost_total : total
+  const scopeCount = Number.isFinite(payload.calls_total) ? payload.calls_total : calls.length
+  const scopeEst = typeof payload.cost_est === 'boolean'
+    ? payload.cost_est
+    : priced.some(call => call.est)
   // Any estimated row makes the sum an estimate too — say so on the total, not
   // only on the individual rows.
-  const totalText = `${priced.some(call => call.est) ? '~' : ''}${price(total)}`
+  const totalText = `${scopeEst ? '~' : ''}${price(scopeTotal)}`
+  const delegatedCalls = Number.isFinite(payload.delegated_calls) ? payload.delegated_calls : 0
+  const delegatedText = delegatedCalls
+    ? t('delegatedNote', delegatedCalls, `${scopeEst ? '~' : ''}${price(payload.delegated_cost || 0)}`)
+    : null
   const allScope = payload.scope === 'all'
 
   // One breadcrumb per app run: which accent token this build actually exposes,
@@ -655,7 +670,10 @@ function CallsFeed({ sessionId, rawSessionId }) {
     busy ? jsx('span', { className: 'hc-feed-live', children: t('live') }) : null,
     stale ? jsx('span', { className: 'hc-note', children: t('notFresh', query.error ? oneLine(String(query.error.message || ''), 60) : '') }) : null,
     calls.length
-      ? jsx('span', { className: 'hc-note', children: t('callsSummary', calls.length, totalText) })
+      ? jsx('span', { className: 'hc-note', children: t('callsSummary', scopeCount, totalText) })
+      : null,
+    delegatedText
+      ? jsx('span', { className: 'hc-note hc-delegated', children: delegatedText })
       : null,
     payload.dropped ? jsx('span', { className: 'hc-note', children: t('olderHidden', payload.dropped) }) : null,
     jsx('button', {

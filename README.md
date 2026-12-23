@@ -107,6 +107,19 @@ tree from `parent_session_id` + `lineage_kind`, which the store records.
 `(profile_dir, session_id)`. Two windows on two backends cannot read each
 other's last reading.
 
+**Ids come in more than one shape.** A chat's stored id is whatever Hermes
+minted for it: the interactive `YYYYMMDD_HHMMSS_hex`, or `run_<32 hex>` from a
+remote `hermes serve` backend, plus the `api_`, `bg_`, `room_`, `cron_` and
+uuid4 shapes. The guard mirrors `session_rules/session_ids.py` — Hermes' own
+recognizers — instead of assuming the CLI shape, so a remote chat reads its
+spend rather than reporting that it has no id. A value it does not recognise
+still renders "No conversation id yet": it never reads some other chat to have
+something to show. `node --test tests/session-id-shape.test.mjs` pins the list.
+
+**The snapshot cache has a ceiling.** One key per chat visited would grow for
+the life of the profile, so `index` keeps the newest 24 keys and evicts the
+rest; an evicted chat simply reads cold the next time it is opened.
+
 **Bars.** They paint from a color resolved at render time
 (`getComputedStyle(document.documentElement)`, skipping empty or `var(...)`
 values) and inlined as a concrete style, because the `--ui-*` tokens differ per

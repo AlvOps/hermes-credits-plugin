@@ -7,4 +7,4 @@ description: >-
   limits come from the gateway's scoped `session.account_usage`; spend comes from a
   plugin-scoped route over the profile's conversation store. No `.env` reads, no
   shell door, no OpenRouter calls of the plugin's own, no borrowed sessions.
-version: "1.2.1"
+version: "1.2.2"

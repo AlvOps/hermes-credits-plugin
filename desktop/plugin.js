@@ -233,6 +233,13 @@ function storageKey(kind, scope, sessionId) {
   return `${kind}:${scope?.connection || 'local'}:${scope?.profile || 'default'}:${sessionId || 'none'}`
 }
 
+/** Storage is localStorage-backed and lives for the life of the profile, so the
+ *  snapshot keys need a ceiling: one key per chat visited would otherwise grow
+ *  without bound (and never shrink, since a chat is never revisited in order).
+ *  The index is the newest-first list of keys this plugin owns. */
+const CACHE_INDEX = 'index'
+const CACHE_MAX_KEYS = 24
+
 function readCached(kind, scope, sessionId) {
   try {
     const cached = store?.get(storageKey(kind, scope, sessionId), null)
@@ -243,8 +250,29 @@ function readCached(kind, scope, sessionId) {
 }
 
 function remember(kind, scope, sessionId, payload) {
+  const key = storageKey(kind, scope, sessionId)
+
   try {
-    store?.set(storageKey(kind, scope, sessionId), payload)
+    store?.set(key, payload)
+
+    // Re-index this key as the newest, then evict past the ceiling. Eviction
+    // only costs a cold read next time that chat is opened.
+    const previous = store?.get(CACHE_INDEX, null)
+    const keys = Array.isArray(previous) ? previous.filter(entry => entry && entry !== key) : []
+
+    keys.push(key)
+
+    while (keys.length > CACHE_MAX_KEYS) {
+      const dropped = keys.shift()
+
+      try {
+        store?.remove?.(dropped)
+      } catch {
+        // A key that will not delete is not worth failing the readout over.
+      }
+    }
+
+    store?.set(CACHE_INDEX, keys)
   } catch {
     // Persistence is a nicety; a failed write must never break the readout.
   }
@@ -302,11 +330,15 @@ function useUsage(sessionId, scope) {
   })
 }
 
-/** Only the focused chat, by its stored id. A runtime id is accepted for the
- *  account RPC (which resolves it), never to pick some other session: the old
- *  reader borrowed whatever session was live, and that is exactly what the
- *  review asked to stop. */
-const DURABLE_ID = /^\d{8}_\d{6}_[0-9a-z]+$/i
+/** Every shape Hermes itself mints for a stored session id — a mirror of
+ *  ``session_rules/session_ids.py`` (SESSION_ID_RECOGNIZERS), which is the one
+ *  authority on this. The renderer used to accept only the interactive
+ *  CLI/TUI timestamp shape, so a chat opened through a remote ``hermes serve``
+ *  backend (``run_<32hex>``) reported "No conversation id yet" instead of its
+ *  spend. Scoping is unchanged: only the focused chat is read, by its stored
+ *  id; a runtime id is accepted for the account RPC (which resolves it), never
+ *  to pick some other session. */
+const DURABLE_ID = /^(?:\d{8}_\d{6}_[0-9a-z]+|cron_[A-Za-z0-9][A-Za-z0-9._-]*_\d{8}_\d{6}|bg_(?:\d{6}_)?[0-9a-f]{6}|room_[0-9a-f]{32}|api_\d{9,}_[0-9a-f]{8}|api-[0-9a-f]{16}|run_[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i
 
 function useFocusedStoredId() {
   const stored = useValue(host.state.focusedStoredSessionId)

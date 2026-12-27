@@ -338,7 +338,7 @@ function useUsage(sessionId, scope) {
  *  spend. Scoping is unchanged: only the focused chat is read, by its stored
  *  id; a runtime id is accepted for the account RPC (which resolves it), never
  *  to pick some other session. */
-const DURABLE_ID = /^(?:\d{8}_\d{6}_[0-9a-z]+|cron_[A-Za-z0-9][A-Za-z0-9._-]*_\d{8}_\d{6}|bg_(?:\d{6}_)?[0-9a-f]{6}|room_[0-9a-f]{32}|api_\d{9,}_[0-9a-f]{8}|api-[0-9a-f]{16}|run_[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i
+const DURABLE_ID = /^(?:local-[0-9a-f]{64}|\d{8}_\d{6}_[0-9a-z]+|cron_[A-Za-z0-9][A-Za-z0-9._-]*_\d{8}_\d{6}|bg_(?:\d{6}_)?[0-9a-f]{6}|room_[0-9a-f]{32}|api_\d{9,}_[0-9a-f]{8}|api-[0-9a-f]{16}|run_[0-9a-f]{32}|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i
 
 function useFocusedStoredId() {
   const stored = useValue(host.state.focusedStoredSessionId)

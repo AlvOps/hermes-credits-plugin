@@ -39,6 +39,10 @@ const ACCEPTED = {
   'api_server session': 'api_1798000000_ab12cd34',
   'chat-completions derived': 'api-0123456789abcdef',
   'run (/v1/runs fallback)': 'run_6296f33d2a7c40598df2960b9229663c',
+  // persistence/authority/bindings.py local_session_id: "local-" + sha256 hex.
+  // Bound local-workspace chats (Desktop attached to a local backend) are stored
+  // under this id; the store resolves it and /usage answers for it.
+  'bound local session': 'local-81c86766887ff2c0b698b74578e16bcfa6666ce36264d0e07d03fce8ccda5f17',
   'uuid4 (acp / v1/responses)': '0123abcd-1234-4abc-8def-0123456789ab'
 }
 
@@ -47,8 +51,8 @@ const ACCEPTED = {
 const REJECTED = {
   empty: '',
   'arbitrary text': 'not-a-session-id',
-  'gateway chat id (a chat key, not a stored session id)':
-    'local-81c86766887ff2c0b698b74578e16bcfa6666ce36264d0e07d03fce8ccda5f17',
+  'local-, 63 hex': `local-${'a'.repeat(63)}`,
+  'local-, non-hex tail': `local-${'g'.repeat(64)}`,
   'run_, 31 hex': `run_${'a'.repeat(31)}`,
   'run_, 33 hex': `run_${'a'.repeat(33)}`,
   'timestamp, no random tail': '20261013_130515_',

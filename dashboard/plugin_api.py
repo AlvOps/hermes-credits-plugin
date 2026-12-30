@@ -23,6 +23,7 @@ own storage the same way.
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
@@ -309,8 +310,9 @@ def usage(
             candidates = list(dict.fromkeys(str(row.get("session_id") or "") for row in rows))
             delegated, delegated_truncated = _delegated_children(store, wanted, candidates)
             payload = assemble(session, rows, delegated, delegated_truncated=delegated_truncated)
-    except Exception as exc:  # fail open: the pane says why instead of breaking
-        return {"error": f"{type(exc).__name__}: {exc}"[:240], "rows": [], "totals": _totals([]),
+    except Exception:  # fail open: the pane stays usable instead of breaking
+        logging.getLogger(__name__).exception("credits: session spend read failed")
+        return {"error": "could not read session usage", "rows": [], "totals": _totals([]),
                 "at": int(time.time() * 1000)}
 
     _cache_put(key, payload)
